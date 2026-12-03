@@ -12,10 +12,15 @@ Codigo unico de simulacao e verificacao dos itens do relatorio:
     item 19         LGR do sistema compensado com PD
     item 21         diagrama de Bode e margens do PD
     itens 20 a 24  resposta, torque, perturbacao e limitacao do PD
+    itens 17 e 18 (PI)  funcao de transferencia, Routh e tentativa de sintonia
+    item 19 (PI)        LGR do sistema compensado com PI
+    item 21 (PI)        diagrama de Bode e margens do PI
+    itens 20 a 24 (PI)  resposta, torque, perturbacao e limitacao do PI
 
 Uso:
     python drone_controle.py          # roda todos os itens e gera as figuras em figs/
     python drone_controle.py 17       # roda apenas o item indicado
+    python drone_controle.py pi17     # itens do PI (pi17, pi19, pi20, pi21)
 
 Requisitos: numpy e matplotlib.
 """
@@ -493,6 +498,211 @@ def item20_24():
 
 
 # ----------------------------------------------------------------------------
+# Controlador PI: L(s) = (Kp + Ki/s) 40/s^2 = 40 (Kp s + Ki)/s^3
+# Simulacao com estados (theta, omega, integral do erro); saturacao opcional do torque.
+# ----------------------------------------------------------------------------
+def simula_pi(Kp, Ki, t, perturbacao=False, ref=THETA_REF, sat=None):
+    """Retorna theta (graus), torque comandado e torque aplicado (N.m).
+    sat = limite simetrico do torque aplicado (None = sem limite). Sem anti-windup."""
+    dt = t[1] - t[0]
+
+    def deriv(tt, x):
+        e = ref - x[0]
+        cmd = Kp * e + Ki * x[2]
+        app = cmd if sat is None else np.clip(cmd, -sat, sat)
+        tau_p = TAU_D if (perturbacao and 4.0 <= tt <= 10.0) else 0.0
+        return np.array([x[1], (app + tau_p) / J, e]), cmd, app
+
+    x = np.zeros(3)
+    th = np.zeros_like(t)
+    cmd_h = np.zeros_like(t)
+    app_h = np.zeros_like(t)
+    for i in range(len(t)):
+        th[i] = x[0]
+        k1, cmd_h[i], app_h[i] = deriv(t[i], x)
+        if i + 1 < len(t):
+            k2, _, _ = deriv(t[i] + dt / 2, x + dt / 2 * k1)
+            k3, _, _ = deriv(t[i] + dt / 2, x + dt / 2 * k2)
+            k4, _, _ = deriv(t[i] + dt, x + dt * k3)
+            x = x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
+    return np.degrees(th), cmd_h, app_h
+
+
+def tempo_ate(sinal, t, limite):
+    """Primeiro instante em que |sinal| ultrapassa o limite (None se nunca ultrapassa)."""
+    idx = np.where(np.abs(sinal) > limite)[0]
+    return t[idx[0]] if len(idx) else None
+
+
+# ----------------------------------------------------------------------------
+# Itens 17 e 18 (PI) - funcoes de transferencia, Routh e tentativa de sintonia
+# ----------------------------------------------------------------------------
+def pi17():
+    print("== Itens 17 e 18: PI ==")
+    print("  C(s) = Kp + Ki/s = (Kp s + Ki)/s")
+    print("  T(s) = 40 (Kp s + Ki) / (s^3 + 40 Kp s + 40 Ki)")
+    print("  equacao caracteristica: s^3 + 0 s^2 + 40 Kp s + 40 Ki = 0")
+    print("  Routh-Hurwitz (cubica s^3 + a2 s^2 + a1 s + a0):")
+    print("    s^3 | 1        40 Kp")
+    print("    s^2 | 0        40 Ki      <- a2 = 0")
+    print("    s^1 | eps    (eps 40Kp - 40Ki)/eps -> -40Ki/eps (negativo)")
+    print("    s^0 | 40 Ki")
+    print("  condicao necessaria a2 a1 > a0: 0 > 40 Ki, falsa para todo Ki > 0")
+    print("  -> duas trocas de sinal na 1a coluna: 2 polos no semiplano direito")
+
+    # Alocacao de polos: polinomio desejado de 3a ordem com p real e par dominante
+    print("  alocacao: (s+p)(s^2 + 2 zeta wn s + wn^2) tem coeficiente de s^2 = p + 2 zeta wn > 0,")
+    print("            mas a equacao do PI tem coeficiente de s^2 igual a 0 -> nao ha solucao")
+
+    # Varredura numerica de (Kp, Ki): menor valor da parte real maxima dos polos
+    kps = np.logspace(-3, 2, 300)
+    kis = np.logspace(-3, 2, 300)
+    menor = np.inf
+    for kp in kps:
+        for ki in kis:
+            menor = min(menor, np.max(np.roots([1.0, 0.0, 40 * kp, 40 * ki]).real))
+    print("  varredura Kp, Ki em [0,001; 100]: menor parte real maxima = %.2e > 0" % menor)
+    print("  (tende a zero apenas quando Ki -> 0, caso limite do P)")
+
+    Kp, Ki = 0.625, 0.625
+    print("  exemplo de tentativa (Kp = %.3f, Ki = %.3f, Ti = Kp/Ki = 1 s):" % (Kp, Ki))
+    polos = np.roots([1.0, 0.0, 40 * Kp, 40 * Ki])
+    for p in polos:
+        print("    polo: %.4f %+.4fj" % (p.real, p.imag))
+    print("  parte real maxima = %.4f > 0 -> instavel" % np.max(polos.real))
+
+
+# ----------------------------------------------------------------------------
+# Item 19 (PI) - LGR com k = 40 Kp e z = Ki/Kp
+# ----------------------------------------------------------------------------
+def pi19():
+    print("== Item 19: LGR do sistema compensado com PI ==")
+    Kp, Ki = 0.625, 0.625
+    z = Ki / Kp
+    k_proj = 40.0 * Kp
+    print("  1 + k (s+z)/s^3 = 0  <=>  s^3 + k s + k z = 0, com k = 40 Kp, z = Ki/Kp = %.2f" % z)
+    print("  assintotas: n - m = 2 -> +-90 graus, centroide em sigma = (0 + z)/2 = %.2f (semiplano direito)" % (z / 2))
+    print("  trecho do eixo real no LGR: (-z, 0) = (-%.1f, 0); sem ponto de separacao para k > 0" % z)
+    polos = np.roots([1.0, 0.0, k_proj, k_proj * z])
+    print("  projeto k = %.2f: polos %s" % (k_proj, np.round(polos, 3)))
+
+    ks = np.linspace(1e-3, 60.0, 1500)
+    ramos = np.array([np.roots([1.0, 0.0, k, k * z]) for k in ks])
+    print("  menor parte real maxima sobre o LGR (k > 0): %.4f > 0" % ramos.real.max(axis=1).min())
+
+    fig, ax = plt.subplots(figsize=(7.4, 5.2))
+    ax.axvspan(0, 1.2, color="tab:red", alpha=0.07)
+    ax.axvspan(-6, 0, color="tab:green", alpha=0.05)
+    ax.axhline(0, color="k", lw=1)
+    ax.axvline(0, color="k", lw=1)
+    for j in range(3):
+        ax.plot(ramos[:, j].real, ramos[:, j].imag, ".", ms=2.5, color="tab:blue")
+    ax.plot(np.full(2, z / 2), [0, 6.0], "--", color="tab:gray", lw=1.2)
+    ax.plot(np.full(2, z / 2), [0, -6.0], "--", color="tab:gray", lw=1.2, label=r"assíntotas ($\sigma_a=z/2$)")
+    ax.plot([0], [0], "x", ms=13, mew=3, color="black", label="polo triplo de MA (s=0)")
+    ax.plot([-z], [0], "o", ms=9, mfc="white", mew=2, color="black", label="zero de MA (s=-Ki/Kp)")
+    ax.plot(polos.real, polos.imag, "D", ms=9, color="tab:red", label="polos do projeto (k = 25)")
+    ax.set_xlim(-3, 2)
+    ax.set_ylim(-8, 8)
+    ax.set_xlabel(r"$\mathrm{Re}(s)$ = $\sigma$ (s$^{-1}$)")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$ (rad/s)")
+    ax.set_title(r"LGR do PI: $s^3+40K_p\,s+40K_i=0$ com $K_i/K_p=1$")
+    ax.text(-2.9, -7.5, "estável", fontsize=8, color="tab:green")
+    ax.text(0.1, -7.5, "instável", fontsize=8, color="tab:red")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper left", fontsize=7.5)
+    plt.tight_layout()
+    salva(fig, "fig_item19_lgr_pi.png")
+
+
+# ----------------------------------------------------------------------------
+# Item 21 (PI) - Bode de malha aberta e margens (nao aplicaveis)
+# ----------------------------------------------------------------------------
+def pi21():
+    print("== Item 21: Bode da malha compensada com PI ==")
+    Kp, Ki = 0.625, 0.625
+    w = np.logspace(-2, 3, 20000)
+    Lw = 40.0 * (Kp * 1j * w + Ki) / (1j * w) ** 3
+    mag_db = 20.0 * np.log10(np.abs(Lw))
+    fase = np.degrees(np.angle(Lw))
+    fase = np.where(fase > 0, fase - 360.0, fase)      # faixa de -270 a -180 graus
+    print("  fase de L: de %.2f a %.2f graus (nunca cruza -180 em omega finito)" % (fase.min(), fase.max()))
+    idx = np.argmin(np.abs(np.abs(Lw) - 1.0))
+    wc = w[idx]
+    mf = fase[idx] + 180.0                             # negativa: resultado formal
+    print("  cruzamento de ganho: wc = %.3f rad/s; fase em wc = %.2f graus" % (wc, fase[idx]))
+    print("  margem de fase formal = %.2f graus (negativa: nao aplicavel, malha instavel)" % mf)
+    print("  margem de ganho: nao definida (fase tende a -180 so quando |L| -> 0)")
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 6.6), sharex=True)
+    ax1.semilogx(w, mag_db, color="tab:blue", lw=2)
+    ax1.axhline(0, color="k", lw=1)
+    ax1.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax1.plot([wc], [0], "o", color="tab:red", ms=7)
+    ax1.set_ylabel(r"$|L(j\omega)|$ (dB)")
+    ax1.set_title(r"Diagrama de Bode de $L(s)=40\,(K_p s+K_i)/s^3$ com PI")
+    ax1.grid(True, which="both", alpha=0.4)
+    ax2.semilogx(w, fase, color="tab:orange", lw=2)
+    ax2.axhline(-180, color="k", lw=1, label=r"$-180^\circ$")
+    ax2.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax2.plot([wc], [fase[idx]], "o", color="tab:red", ms=7)
+    ax2.set_xlabel(r"$\omega$ (rad/s)")
+    ax2.set_ylabel("fase (graus)")
+    ax2.set_ylim(-285, -165)
+    ax2.grid(True, which="both", alpha=0.4)
+    ax2.legend(loc="upper right", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item21_bode_pi.png")
+
+
+# ----------------------------------------------------------------------------
+# Itens 20, 22, 23 e 24 (PI) - degrau, torque, perturbacao e limitacao
+# ----------------------------------------------------------------------------
+def pi20_24():
+    print("== Itens 20, 22, 23 e 24: PI (Kp = 0,625; Ki = 0,625) ==")
+    Kp, Ki = 0.625, 0.625
+    t = np.linspace(0.0, 14.0, 14001)
+    th_lin, cmd_lin, _ = simula_pi(Kp, Ki, t)
+    th_sat, cmd_sat, app_sat = simula_pi(Kp, Ki, t, sat=TAU_MAX)
+    th_pert, _, _ = simula_pi(Kp, Ki, t, perturbacao=True)
+
+    print("  item 20: sem saturacao, |theta| passa de 90 graus em t = %.2f s; theta(14 s) = %.0f graus"
+          % (tempo_ate(th_lin, t, 90.0), th_lin[-1]))
+    print("           com saturacao (|tau| <= %.3f): |theta| passa de 90 graus em t = %.2f s; theta(14 s) = %.0f graus"
+          % (TAU_MAX, tempo_ate(th_sat, t, 90.0), th_sat[-1]))
+    print("           Mp, tr, ts e erro de regime: nao aplicaveis (sem regime estacionario)")
+    print("  item 22: torque comandado sem limite: maximo %.2f N.m em 0 <= t <= 14 s" % np.max(np.abs(cmd_lin)))
+    t_sat = t[np.where(np.abs(app_sat) >= TAU_MAX - 1e-9)[0][0]]
+    print("           torque aplicado com saturacao: maximo %.3f N.m (= limite) a partir de t = %.2f s"
+          % (np.max(np.abs(app_sat)), t_sat))
+    print("  item 23: com perturbacao de 0,05 N.m (4 s a 10 s), |theta| passa de 90 graus em t = %.2f s"
+          % tempo_ate(th_pert, t, 90.0))
+    print("           erro de regime tau_d/Kp nao se aplica: o sistema nao tem regime estacionario")
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 6.4), sharex=True)
+    ax1.plot(t, th_lin, color="tab:blue", lw=2, label="PI sem saturação")
+    ax1.plot(t, th_sat, color="tab:purple", lw=1.5, ls="--", label=r"PI com saturação ($\pm2{,}943$ N$\cdot$m)")
+    ax1.axhline(THETA_REF_DEG, color="k", ls="--", lw=1, label=r"referência $10^\circ$")
+    ax1.set_ylim(-400, 400)
+    ax1.set_ylabel(r"$\theta$ (graus)")
+    ax1.set_title("(a) Resposta ao degrau de 10°: divergência (itens 20 e 24)")
+    ax1.grid(True, alpha=0.4)
+    ax1.legend(loc="upper left", fontsize=8)
+    ax2.plot(t, cmd_lin, color="tab:orange", lw=2, label="torque comandado (sem limite)")
+    ax2.plot(t, app_sat, color="tab:red", lw=1.5, ls="--", label="torque aplicado (com saturação)")
+    ax2.axhline(TAU_MAX, color="k", ls=":", lw=1.2)
+    ax2.axhline(-TAU_MAX, color="k", ls=":", lw=1.2, label=r"limite $\pm2{,}943$ N$\cdot$m")
+    ax2.set_ylim(-25, 25)
+    ax2.set_xlabel("t (s)")
+    ax2.set_ylabel(r"$\tau_c$ (N$\cdot$m)")
+    ax2.set_title("(b) Torque de controle (item 22)")
+    ax2.grid(True, alpha=0.4)
+    ax2.legend(loc="lower left", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item20_24_pi.png")
+
+
+# ----------------------------------------------------------------------------
 # Execucao
 # ----------------------------------------------------------------------------
 ITENS = {
@@ -506,6 +716,10 @@ ITENS = {
     "19": item19,
     "20": item20_24,
     "21": item21,
+    "pi17": pi17,
+    "pi19": pi19,
+    "pi20": pi20_24,
+    "pi21": pi21,
 }
 
 if __name__ == "__main__":

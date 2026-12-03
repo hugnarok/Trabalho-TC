@@ -17,6 +17,7 @@ pip install numpy matplotlib
 ```bash
 python drone_controle.py          # roda todos os itens e gera as figuras em figs/
 python drone_controle.py 17       # roda só o item indicado (ex.: 5, 7, 9, 10, 11, 13, 17, 19, 20, 21)
+python drone_controle.py pi17     # itens do PI (pi17, pi19, pi20, pi21)
 ```
 
 A pasta `figs/` é criada automaticamente. Os resultados são impressos no terminal.
@@ -35,6 +36,10 @@ A pasta `figs/` é criada automaticamente. Os resultados são impressos no termi
 | 19 | `item19` | LGR do sistema compensado com PD |
 | 21 | `item21` | Diagrama de Bode e margens |
 | 20, 22, 23 e 24 | `item20_24` | Resposta, torque, perturbação e limitação do PD |
+| 17 e 18 (PI) | `pi17` | Função de transferência, Routh–Hurwitz e tentativa de sintonia do PI |
+| 19 (PI) | `pi19` | LGR do sistema compensado com PI |
+| 21 (PI) | `pi21` | Diagrama de Bode do PI e margens (não aplicáveis) |
+| 20, 22, 23 e 24 (PI) | `pi20` | Resposta, torque e divergência do PI, com e sem saturação |
 
 ## Modelo
 
