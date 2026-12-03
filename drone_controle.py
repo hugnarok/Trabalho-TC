@@ -16,11 +16,21 @@ Codigo unico de simulacao e verificacao dos itens do relatorio:
     item 19 (PI)        LGR do sistema compensado com PI
     item 21 (PI)        diagrama de Bode e margens do PI
     itens 20 a 24 (PI)  resposta, torque, perturbacao e limitacao do PI
+    itens 17 e 18 (PID) funcao de transferencia, Routh e alocacao de polos por polinomio de 3a ordem
+    item 19 (PID)       LGR do sistema compensado com PID
+    item 20 e 22 (PID)  resposta e torque do PID
+    item 21 (PID)       Bode e margens do PID (sistema condicionalmente estavel)
+    item 23 (PID)       rejeicao da perturbacao de 0,05 N.m
+    item 24 (PID)       limitacoes: par dominante com zeta <= 1 e sensibilidade a J
+    item 25             tabela comparativa (P, PD, PI, PID)
+    item 26             resposta dos quatro controladores em um mesmo grafico
+    item 27             comportamento diante da perturbacao
 
 Uso:
     python drone_controle.py          # roda todos os itens e gera as figuras em figs/
     python drone_controle.py 17       # roda apenas o item indicado
     python drone_controle.py pi17     # itens do PI (pi17, pi19, pi20, pi21)
+    python drone_controle.py pid17    # itens do PID (pid17, pid19, pid20, pid21, pid23 a pid27)
 
 Requisitos: numpy e matplotlib.
 """
@@ -501,17 +511,20 @@ def item20_24():
 # Controlador PI: L(s) = (Kp + Ki/s) 40/s^2 = 40 (Kp s + Ki)/s^3
 # Simulacao com estados (theta, omega, integral do erro); saturacao opcional do torque.
 # ----------------------------------------------------------------------------
-def simula_pi(Kp, Ki, t, perturbacao=False, ref=THETA_REF, sat=None):
-    """Retorna theta (graus), torque comandado e torque aplicado (N.m).
-    sat = limite simetrico do torque aplicado (None = sem limite). Sem anti-windup."""
+def simula_pid(Kp, Ki, Kd, t, perturbacao=False, ref=THETA_REF, sat=None, J_real=None):
+    """PI (Kd = 0) ou PID com derivada sobre a medida: tau_c = Kp e + Ki int(e) - Kd dtheta/dt.
+    Retorna theta (graus), torque comandado e torque aplicado (N.m).
+    sat = limite simetrico do torque aplicado (None = sem limite). Sem anti-windup.
+    J_real = inercia verdadeira da planta (para testar sensibilidade); padrao = J do projeto."""
     dt = t[1] - t[0]
+    J_sim = J if J_real is None else J_real
 
     def deriv(tt, x):
         e = ref - x[0]
-        cmd = Kp * e + Ki * x[2]
+        cmd = Kp * e + Ki * x[2] - Kd * x[1]
         app = cmd if sat is None else np.clip(cmd, -sat, sat)
         tau_p = TAU_D if (perturbacao and 4.0 <= tt <= 10.0) else 0.0
-        return np.array([x[1], (app + tau_p) / J, e]), cmd, app
+        return np.array([x[1], (app + tau_p) / J_sim, e]), cmd, app
 
     x = np.zeros(3)
     th = np.zeros_like(t)
@@ -662,9 +675,9 @@ def pi20_24():
     print("== Itens 20, 22, 23 e 24: PI (Kp = 0,625; Ki = 0,625) ==")
     Kp, Ki = 0.625, 0.625
     t = np.linspace(0.0, 14.0, 14001)
-    th_lin, cmd_lin, _ = simula_pi(Kp, Ki, t)
-    th_sat, cmd_sat, app_sat = simula_pi(Kp, Ki, t, sat=TAU_MAX)
-    th_pert, _, _ = simula_pi(Kp, Ki, t, perturbacao=True)
+    th_lin, cmd_lin, _ = simula_pid(Kp, Ki, 0.0, t)
+    th_sat, cmd_sat, app_sat = simula_pid(Kp, Ki, 0.0, t, sat=TAU_MAX)
+    th_pert, _, _ = simula_pid(Kp, Ki, 0.0, t, perturbacao=True)
 
     print("  item 20: sem saturacao, |theta| passa de 90 graus em t = %.2f s; theta(14 s) = %.0f graus"
           % (tempo_ate(th_lin, t, 90.0), th_lin[-1]))
@@ -703,6 +716,334 @@ def pi20_24():
 
 
 # ----------------------------------------------------------------------------
+# Controlador PID (derivada sobre a medida): C(s) = Kp + Ki/s + Kd s
+# Malha: 1 + 40 (Kd s^2 + Kp s + Ki)/s^3 = 0  ->  s^3 + 40Kd s^2 + 40Kp s + 40Ki = 0
+# ----------------------------------------------------------------------------
+PID_POLOS = (1.25, 13.5, 33.75)    # polos desejados (s+p1)(s+p2)(s+p3), item 18 (melhor da busca)
+KP_MAX = TAU_MAX / THETA_REF       # maior Kp para o torque inicial Kp*0,1745 caber no limite
+TORQUE_MAX_PID = 2.25              # referencia para o texto (valor medido no item 22)
+
+
+def ganhos_pid(polos):
+    """Compara s^3 + 40Kd s^2 + 40Kp s + 40Ki com (s+p1)(s+p2)(s+p3)."""
+    p1, p2, p3 = polos
+    Kd = (p1 + p2 + p3) / 40.0
+    Kp = (p1 * p2 + p1 * p3 + p2 * p3) / 40.0
+    Ki = p1 * p2 * p3 / 40.0
+    return Kp, Ki, Kd
+
+
+def margens_pid(Kp, Ki, Kd):
+    """Frequencia de cruzamento, margem de fase e margem de ganho (dB, ou None) de
+    L(s) = 40 (Kd s^2 + Kp s + Ki)/s^3. A fase comeca em -270 graus (tres integradores)."""
+    w = np.logspace(-3, 3, 100000)
+    s = 1j * w
+    L = 40.0 * (Kd * s**2 + Kp * s + Ki) / s**3
+    mag = np.abs(L)
+    fase = np.degrees(np.unwrap(np.angle(L)))
+    if fase[0] > 0:
+        fase = fase - 360.0
+    i = np.argmin(np.abs(mag - 1.0))
+    mf = 180.0 + fase[i]
+    cruz = np.where(np.diff(np.sign(fase + 180.0)) != 0)[0]
+    mg_db = -20.0 * np.log10(mag[cruz[0]]) if len(cruz) else None
+    return w[i], mf, mg_db
+
+
+def metricas_pid(Kp, Ki, Kd, J_real=None):
+    """Mp, tr, ts, erro e torque maximo do degrau de 10 graus (sem perturbacao)."""
+    t = np.linspace(0.0, 6.0, 3001)
+    th, tau, _ = simula_pid(Kp, Ki, Kd, t, J_real=J_real)
+    Mp, tr, ts, ess = indicadores(th, t)
+    return Mp, tr, ts, ess, np.max(np.abs(tau)), th, tau
+
+
+def pid_busca():
+    """Varredura de polos reais (s+a)(s+b)(s+c) que atendem aos requisitos de Mp, tr, ts, MF
+    e torque. Retorna as sintonias viaveis ordenadas pela folga minima relativa aos limites."""
+    cand = []
+    for a in np.arange(0.5, 2.01, 0.25):
+        for b in np.arange(10.0, 16.01, 0.5):
+            for m in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0]:
+                c = m * b
+                Kp, Ki, Kd = ganhos_pid((a, b, c))
+                if Kp > KP_MAX:
+                    continue
+                Mp, tr, ts, ess, tau_max, _, _ = metricas_pid(Kp, Ki, Kd)
+                if ts is None or Mp > 10 or tr > 0.8 or ts > 2:
+                    continue
+                _, mf, _ = margens_pid(Kp, Ki, Kd)
+                if mf < 45:
+                    continue
+                folga = min(1 - Mp / 10, 1 - ts / 2, 1 - tr / 0.8, 1 - tau_max / TAU_MAX)
+                cand.append((folga, (a, b, c), Kp, Ki, Kd, Mp, tr, ts, mf, tau_max))
+    cand.sort(key=lambda r: -r[0])
+    return cand
+
+
+def pid17():
+    print("== Itens 17 e 18: PID ==")
+    print("  C(s) = Kp + Ki/s + Kd s ;  T(s) = 40 (Kp s + Ki)/(s^3 + 40 Kd s^2 + 40 Kp s + 40 Ki)")
+    print("  Routh: 40Kd > 0, 40Kp > 0, 40Ki > 0 e (40Kd)(40Kp) > 40Ki, ou seja 40 Kd Kp > Ki")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    print("  alocacao (s+%.2f)(s+%.2f)(s+%.2f): Kp = %.4f, Ki = %.4f, Kd = %.4f" %
+          (PID_POLOS + (Kp, Ki, Kd)))
+    print("  Routh: 40 Kd Kp = %.2f > Ki = %.2f" % (40 * Kd * Kp, Ki))
+    print("  polos de malha fechada:", np.round(np.roots([1.0, 40 * Kd, 40 * Kp, 40 * Ki]), 3))
+    print("  zero da malha em -Ki/Kp = %.3f (proximo do polo lento -%.2f)" % (-Ki / Kp, PID_POLOS[0]))
+    print("  busca de sintonias com polos reais (Kp <= %.2f):" % KP_MAX)
+    cand = pid_busca()
+    print("    %d sintonias atendem Mp<=10%%, tr<=0,8 s, ts<=2 s, MF>=45 e torque<=2,943 N.m" % len(cand))
+    for r in cand[:3]:
+        print("    polos %s: Kp=%.3f Ki=%.3f Kd=%.3f | Mp=%.2f%% tr=%.3f ts=%.3f MF=%.1f tau_max=%.3f folga=%.3f" %
+              (np.round(r[1], 2), r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[0]))
+
+
+def pid19():
+    print("== Item 19: LGR do sistema compensado com PID ==")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    zeros = np.roots([Kd, Kp, Ki])
+    print("  L(s) = 40 (Kd s^2 + Kp s + Ki)/s^3 : polos de MA = 0 (triplo); zeros de MA =", np.round(zeros, 3))
+    print("  assintotas: n - m = 1 (180 graus); centroide = -soma dos zeros = %.3f" % (-zeros.sum().real))
+    print("  faixa de estabilidade: alpha > Ki/(40 Kd Kp) = %.4f (sem limite superior)" % (Ki / (40 * Kd * Kp)))
+    alphas = np.logspace(-3, 2.5, 1500)
+    ramos = np.array([np.roots([1.0, 40 * a * Kd, 40 * a * Kp, 40 * a * Ki]) for a in alphas])
+    print("  alpha = 1: polos", np.round(np.roots([1.0, 40 * Kd, 40 * Kp, 40 * Ki]), 3))
+
+    fig, ax = plt.subplots(figsize=(7.4, 5.2))
+    ax.axhline(0, color="k", lw=1)
+    ax.axvline(0, color="k", lw=1)
+    ax.axvspan(-40, 0, color="tab:green", alpha=0.04)
+    ax.axvspan(0, 3, color="tab:red", alpha=0.07)
+    for j in range(3):
+        ax.plot(ramos[:, j].real, ramos[:, j].imag, ".", ms=2, color="tab:blue")
+    ax.plot([0], [0], "x", ms=13, mew=3, color="black", label="polo triplo de MA (s=0)")
+    ax.plot(zeros.real, zeros.imag, "o", ms=9, mfc="white", mew=2, color="black", label="zeros de MA")
+    ax.plot(np.roots([1.0, 40 * Kd, 40 * Kp, 40 * Ki]).real,
+            np.roots([1.0, 40 * Kd, 40 * Kp, 40 * Ki]).imag,
+            "D", ms=9, color="tab:red", label="polos do projeto (alpha = 1)")
+    ax.set_xlim(-30, 3)
+    ax.set_ylim(-30, 30)
+    ax.set_xlabel(r"$\mathrm{Re}(s)$ = $\sigma$ (s$^{-1}$)")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$ (rad/s)")
+    ax.set_title(r"LGR do PID: $1+\alpha\,40(K_d s^2+K_p s+K_i)/s^3=0$")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper left", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item19_lgr_pid.png")
+
+
+def pid21():
+    print("== Item 21: Bode da malha compensada com PID ==")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    wc, mf, mg_db = margens_pid(Kp, Ki, Kd)
+    w = np.logspace(-2, 3, 20000)
+    s = 1j * w
+    L = 40.0 * (Kd * s**2 + Kp * s + Ki) / s**3
+    mag_db = 20.0 * np.log10(np.abs(L))
+    fase = np.degrees(np.unwrap(np.angle(L)))
+    if fase[0] > 0:
+        fase = fase - 360.0
+    print("  fase de L: de %.1f a %.1f graus" % (fase.min(), fase.max()))
+    print("  wc = %.3f rad/s; margem de fase = %.2f graus" % (wc, mf))
+    print("  margem de ganho:", "nao definida (fase nao cruza -180)" if mg_db is None else "%.2f dB" % mg_db)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 6.6), sharex=True)
+    ax1.semilogx(w, mag_db, color="tab:blue", lw=2)
+    ax1.axhline(0, color="k", lw=1)
+    ax1.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax1.plot([wc], [0], "o", color="tab:red", ms=7)
+    ax1.set_ylabel(r"$|L(j\omega)|$ (dB)")
+    ax1.set_title(r"Diagrama de Bode de $L(s)=40\,(K_d s^2+K_p s+K_i)/s^3$ com PID")
+    ax1.grid(True, which="both", alpha=0.4)
+    ax2.semilogx(w, fase, color="tab:orange", lw=2)
+    ax2.axhline(-180, color="k", lw=1, label=r"$-180^\circ$")
+    ax2.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax2.plot([wc], [fase[np.argmin(np.abs(w - wc))]], "o", color="tab:red", ms=7)
+    # cruzamento de fase de -180 graus (define a margem de ganho)
+    cruz = np.where(np.diff(np.sign(fase + 180.0)) != 0)[0]
+    if len(cruz):
+        wg = w[cruz[0]]
+        ax1.plot([wg], [mag_db[cruz[0]]], "s", color="tab:green", ms=7)
+        ax2.plot([wg], [-180.0], "s", color="tab:green", ms=7,
+                 label="cruzamento de -180 (MG = %.2f dB)" % mg_db)
+        ax2.axvline(wg, color="tab:green", ls=":", lw=1)
+    ax2.set_xlabel(r"$\omega$ (rad/s)")
+    ax2.set_ylabel("fase (graus)")
+    ax2.grid(True, which="both", alpha=0.4)
+    ax2.legend(loc="lower right", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item21_bode_pid.png")
+
+
+def pid20():
+    print("== Itens 20 e 22: PID (degrau de 10 graus) ==")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    Mp, tr, ts, ess, tau_max, th, tau = metricas_pid(Kp, Ki, Kd)
+    t = np.linspace(0.0, 6.0, 3001)
+    print("  item 20: Mp = %.2f %%, tr = %.3f s, ts = %.3f s, erro de regime = %.4f graus" % (Mp, tr, ts, ess))
+    f_base = MASSA * G_ACC / 4.0
+    print("  item 22: torque maximo = %.3f N.m em t = %.2f s (limite %.3f N.m; folga %.0f %%)" %
+          (tau_max, t[np.argmax(np.abs(tau))], TAU_MAX, 100 * (1 - tau_max / TAU_MAX)))
+    print("           empuxo por motor: [%.3f; %.3f] N (faixa 0 a 8 N)" %
+          (f_base - tau_max / (4 * L), f_base + tau_max / (4 * L)))
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 6.4), sharex=True)
+    ax1.plot(t, th, color="tab:blue", lw=2, label="PID")
+    ax1.axhline(THETA_REF_DEG, color="k", ls="--", lw=1, label=r"referência $10^\circ$")
+    ax1.axhspan(9.8, 10.2, color="tab:green", alpha=0.2, label=r"faixa de $\pm2\%$")
+    ax1.set_ylabel(r"$\theta$ (graus)")
+    ax1.set_title("(a) Resposta ao degrau de 10° (item 20)")
+    ax1.grid(True, alpha=0.4)
+    ax1.legend(loc="lower right", fontsize=8)
+    ax2.plot(t, tau, color="tab:orange", lw=2, label=r"$\tau_c$ do PID")
+    ax2.axhline(TAU_MAX, color="tab:red", ls=":", lw=1.2, label=r"limite $\pm2{,}943$ N$\cdot$m")
+    ax2.axhline(-TAU_MAX, color="tab:red", ls=":", lw=1.2)
+    ax2.set_xlabel("t (s)")
+    ax2.set_ylabel(r"$\tau_c$ (N$\cdot$m)")
+    ax2.set_title("(b) Torque de controle (item 22)")
+    ax2.grid(True, alpha=0.4)
+    ax2.legend(loc="upper right", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item20_22_pid.png")
+
+
+def pid23():
+    print("== Item 23: PID com perturbacao de 0,05 N.m de t = 4 s a t = 10 s ==")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    print("  Theta/Td = 40 s/(s^3 + 40 Kd s^2 + 40 Kp s + 40 Ki); erro de regime = 0 (integral, malha estavel)")
+    t = np.linspace(0.0, 14.0, 14001)
+    th, tau, _ = simula_pid(Kp, Ki, Kd, t, perturbacao=True)
+    janela = (t >= 4.0) & (t <= 10.0)
+    desvio = th[janela].max() - THETA_REF_DEG
+    print("  desvio maximo durante a perturbacao: %.3f graus (instante t = %.2f s)" %
+          (desvio, t[janela][np.argmax(th[janela])]))
+    print("  angulo em t = 9,99 s: %.4f graus; em t = 14 s: %.4f graus" %
+          (th[np.argmin(np.abs(t - 9.99))], th[-1]))
+    print("  torque em t = 9,99 s: %.4f N.m (deve tender a -tau_d = -0,05)" % tau[np.argmin(np.abs(t - 9.99))])
+    apos = (t > 10.0) & (np.abs(th - THETA_REF_DEG) > 0.02 * THETA_REF_DEG)
+    if apos.any():
+        print("  apos t = 10 s, o angulo sai da faixa de 2 %% ate t = %.2f s" % t[np.where(apos)[0][-1]])
+    else:
+        print("  apos t = 10 s, o angulo nao sai da faixa de 2 % (0,2 graus)")
+
+
+def limite_par_dominante():
+    """Sintonias com par dominante (s^2 + 2 zeta w s + w^2) e polo real: menor Mp obtido."""
+    t = np.linspace(0.0, 6.0, 3001)
+    for zeta in [0.7, 0.8, 0.9, 1.0]:
+        melhor = None
+        for w in np.arange(4.0, 12.01, 1.0):
+            for f in np.logspace(-1, 1.5, 15):
+                P = f * w
+                Kd = (P + 2 * zeta * w) / 40.0
+                Kp = (w**2 + 2 * P * zeta * w) / 40.0
+                Ki = P * w**2 / 40.0
+                th, _, _ = simula_pid(Kp, Ki, Kd, t)
+                Mp, tr, ts, _ = indicadores(th, t)
+                if melhor is None or Mp < melhor[0]:
+                    melhor = (Mp, w, P, ts)
+        print("  zeta = %.1f: menor Mp = %.2f %% (w = %.1f, polo real = %.2f, ts = %s)" %
+              (zeta, melhor[0], melhor[1], melhor[2], "%.2f s" % melhor[3] if melhor[3] is not None else "n/a"))
+
+
+def pid24():
+    print("== Item 24: limitacoes e robustez do PID ==")
+    print("  (a) par dominante com zeta <= 1 e polo real (sem limite de torque):")
+    limite_par_dominante()
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    print("  (b) sensibilidade a erro na inercia (J real = J (1 + delta)):")
+    for delta in [-0.10, -0.05, 0.0, 0.05, 0.10]:
+        Mp, tr, ts, ess, tau_max, _, _ = metricas_pid(Kp, Ki, Kd, J_real=J * (1 + delta))
+        print("      delta = %+.2f: Mp = %6.2f %%, tr = %.3f s, ts = %s, torque max = %.3f N.m" %
+              (delta, Mp, tr, "%.2f s" % ts if ts is not None else "n/a", tau_max))
+    print("  (c) saturacao: torque maximo = %.3f N.m < %.3f N.m; a saturacao nao atua na manobra" %
+          (metricas_pid(Kp, Ki, Kd)[4], TAU_MAX))
+
+
+def pid25():
+    print("== Item 25: tabela comparativa (P, PD, PI, PID) ==")
+    K_P = 5.73
+    t = np.linspace(0.0, 14.0, 14001)
+    th_p, tau_p = simula(K_P, 0.0, t)
+    Mp_p, tr_p, ts_p, _ = indicadores(th_p, t)
+    print("  P (K = %.2f): Mp = %.1f %%, tr = %.3f s, ts = %s, erro de regime = nao se aplica, "
+          "torque max = %.3f N.m, MF = 0 graus e MG = 0 dB (malha marginal)" %
+          (K_P, Mp_p, tr_p, "n/a", np.max(np.abs(tau_p))))
+    Kp, Kd = 0.625, 0.175
+    th_d, tau_d = simula(Kp, Kd, t)
+    Mp_d, tr_d, ts_d, ess_d = indicadores(th_d, t, janela=4.0)
+    print("  PD: Mp = %.2f %%, tr = %.3f s, ts = %.3f s, erro = %.4f graus, torque max = %.3f N.m, MF = 65,2 graus" %
+          (Mp_d, tr_d, ts_d, ess_d, np.max(np.abs(tau_d))))
+    print("  PI: divergente; metricas nao aplicaveis; torque max = limite (saturado)")
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    Mp, tr, ts, ess, tau_max, _, _ = metricas_pid(Kp, Ki, Kd)
+    wc, mf, mg_db = margens_pid(Kp, Ki, Kd)
+    print("  PID: Mp = %.2f %%, tr = %.3f s, ts = %.3f s, erro = %.4f graus, torque max = %.3f N.m, "
+          "MF = %.1f graus, MG = %s" % (Mp, tr, ts, ess, tau_max, mf,
+                                       "nao definida" if mg_db is None else "%.2f dB" % mg_db))
+
+
+def pid26():
+    print("== Item 26: respostas dos controladores em um mesmo grafico ==")
+    t = np.linspace(0.0, 8.0, 8001)
+    th_p, _ = simula(5.73, 0.0, t)
+    th_d, _ = simula(0.625, 0.175, t)
+    th_i, _, _ = simula_pid(0.625, 0.625, 0.0, t)
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    th_pid, _, _ = simula_pid(Kp, Ki, Kd, t)
+    fig, ax = plt.subplots(figsize=(7.6, 4.8))
+    ax.axhline(THETA_REF_DEG, color="k", ls="--", lw=1.2, label=r"referência $10^\circ$")
+    ax.axhspan(9.8, 10.2, color="tab:green", alpha=0.12, label=r"faixa de $\pm2\%$")
+    ax.plot(t, th_p, color="tab:gray", lw=1.8, label=r"P ($K=5{,}73$)")
+    ax.plot(t, th_d, color="tab:blue", lw=2, label=r"PD ($K_p=0{,}625$; $K_d=0{,}175$)")
+    ax.plot(t, np.clip(th_i, -20, 60), color="tab:purple", lw=1.5, ls="--",
+            label="PI (diverge; fora da escala a partir de 4,9 s)")
+    ax.plot(t, th_pid, color="tab:red", lw=2, label="PID (alocação de polos)")
+    ax.set_xlim(0, 8)
+    ax.set_ylim(-20, 60)
+    ax.set_xlabel("t (s)")
+    ax.set_ylabel(r"$\theta$ (graus)")
+    ax.set_title(r"Resposta ao degrau de $10^\circ$: P, PD, PI e PID")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper right", fontsize=7.5)
+    plt.tight_layout()
+    salva(fig, "fig_item26_comparacao.png")
+
+
+def pid27():
+    print("== Item 27: comportamento diante da perturbacao (0,05 N.m de 4 s a 10 s) ==")
+    t = np.linspace(0.0, 14.0, 14001)
+    th_p, _ = simula(5.73, 0.0, t, perturbacao=True)
+    th_d, _ = simula(0.625, 0.175, t, perturbacao=True)
+    th_i, _, _ = simula_pid(0.625, 0.625, 0.0, t, perturbacao=True)
+    Kp, Ki, Kd = ganhos_pid(PID_POLOS)
+    th_pid, _, _ = simula_pid(Kp, Ki, Kd, t, perturbacao=True)
+    fig, ax = plt.subplots(figsize=(7.6, 4.8))
+    ax.axvspan(4, 10, color="tab:red", alpha=0.07, label="perturbação 0,05 N·m")
+    ax.axhline(THETA_REF_DEG, color="k", ls="--", lw=1.2, label=r"referência $10^\circ$")
+    ax.plot(t, th_p, color="tab:gray", lw=1.8, label=r"P ($K=5{,}73$)")
+    ax.plot(t, th_d, color="tab:blue", lw=2, label="PD")
+    ax.plot(t, np.clip(th_i, -20, 60), color="tab:purple", lw=1.5, ls="--", label="PI (diverge)")
+    ax.plot(t, th_pid, color="tab:red", lw=2, label="PID")
+    ax.set_xlim(0, 14)
+    ax.set_ylim(-20, 60)
+    ax.set_xlabel("t (s)")
+    ax.set_ylabel(r"$\theta$ (graus)")
+    ax.set_title("Resposta com perturbação de 0,05 N·m entre 4 s e 10 s")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper right", fontsize=7.5)
+    plt.tight_layout()
+    salva(fig, "fig_item27_perturbacao.png")
+    janela = (t >= 4) & (t <= 10)
+    print("  P    oscila entre %.2f e %.2f graus em 4-10 s (sem regime; erro medio = tau_d/K = 0,5 graus)" %
+          (th_p[janela].min(), th_p[janela].max()))
+    for nome, th in [("PD", th_d), ("PID", th_pid)]:
+        print("  %-4s desvio maximo em 4-10 s = %.3f graus; angulo em 9,99 s = %.3f graus" %
+              (nome, th[janela].max() - THETA_REF_DEG, th[np.argmin(np.abs(t - 9.99))]))
+
+
+# ----------------------------------------------------------------------------
 # Execucao
 # ----------------------------------------------------------------------------
 ITENS = {
@@ -720,6 +1061,15 @@ ITENS = {
     "pi19": pi19,
     "pi20": pi20_24,
     "pi21": pi21,
+    "pid17": pid17,
+    "pid19": pid19,
+    "pid20": pid20,
+    "pid21": pid21,
+    "pid23": pid23,
+    "pid24": pid24,
+    "pid25": pid25,
+    "pid26": pid26,
+    "pid27": pid27,
 }
 
 if __name__ == "__main__":

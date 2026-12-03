@@ -40,6 +40,15 @@ A pasta `figs/` é criada automaticamente. Os resultados são impressos no termi
 | 19 (PI) | `pi19` | LGR do sistema compensado com PI |
 | 21 (PI) | `pi21` | Diagrama de Bode do PI e margens (não aplicáveis) |
 | 20, 22, 23 e 24 (PI) | `pi20` | Resposta, torque e divergência do PI, com e sem saturação |
+| 17 e 18 (PID) | `pid17` | Função de transferência, Routh, alocação de polos e busca de sintonia |
+| 19 (PID) | `pid19` | LGR do sistema compensado com PID |
+| 20 e 22 (PID) | `pid20` | Resposta ao degrau e torque do PID |
+| 21 (PID) | `pid21` | Diagrama de Bode e margens do PID |
+| 23 (PID) | `pid23` | Rejeição da perturbação de 0,05 N·m |
+| 24 (PID) | `pid24` | Limitações: par dominante com ζ ≤ 1 e sensibilidade à inércia |
+| 25 | `pid25` | Tabela comparativa dos quatro controladores |
+| 26 | `pid26` | Respostas dos quatro controladores em um mesmo gráfico |
+| 27 | `pid27` | Comportamento diante da perturbação |
 
 ## Modelo
 
