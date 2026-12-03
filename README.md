@@ -1,0 +1,56 @@
+# Trabalho de Teoria de Controle: Tema 1 (drone quadricóptero)
+
+Código de simulação e verificação do relatório *Modelagem e Estabilização de um Drone Quadricóptero*.
+Todos os resultados numéricos e figuras citados no relatório saem deste código.
+
+## Requisitos
+
+- Python 3.9+
+- `numpy` e `matplotlib`
+
+```bash
+pip install numpy matplotlib
+```
+
+## Como rodar
+
+```bash
+python drone_controle.py          # roda todos os itens e gera as figuras em figs/
+python drone_controle.py 17       # roda só o item indicado (ex.: 5, 7, 9, 10, 11, 13, 17, 19, 20, 21)
+```
+
+A pasta `figs/` é criada automaticamente. Os resultados são impressos no terminal.
+
+## Mapa item do relatório → função
+
+| Item | Função | Conteúdo |
+|------|--------|----------|
+| 5 | `item5` | Resposta da planta \(G(s)=40/s^2\) ao degrau de torque |
+| 6 e 7 | `item7` | Equação característica \(s^2+40K=0\) e Routh–Hurwitz |
+| 9 | `item9` | Frequência natural, amortecimento e período para \(K\) |
+| 10 | `item10` | Erro com perturbação e limites de ganho |
+| 11 | `item11` | LGR do controlador proporcional e região desejada |
+| 13 a 15 | `item13` | Resposta ao degrau de \(10^\circ\) com controlador P |
+| 17 e 18 | `item17` | Sintonia do PD por alocação de polos |
+| 19 | `item19` | LGR do sistema compensado com PD |
+| 21 | `item21` | Diagrama de Bode e margens |
+| 20, 22, 23 e 24 | `item20_24` | Resposta, torque, perturbação e limitação do PD |
+
+## Modelo
+
+Planta de pitch, com \(J=0{,}025\) kg·m² e \(G(s)=\Theta(s)/T_c(s)=1/(Js^2)=40/s^2\).
+Em malha fechada, o controlador PD atua como
+
+\[
+\tau_c = K_p\,(\theta_{ref}-\theta) - K_d\,\dot\theta,
+\qquad
+J\ddot\theta = \tau_c + \tau_d(t),
+\]
+
+com \(\tau_d=0{,}05\) N·m de \(t=4\) s a \(t=10\) s, conforme o enunciado.
+A simulação usa Runge–Kutta de 4ª ordem.
+
+## Projeto adotado
+
+- PD: \(\omega_n = 5\) rad/s e \(\zeta = 0{,}7\), o que dá \(K_p = 0{,}625\) N·m/rad e \(K_d = 0{,}175\) N·m·s/rad.
+- Ganho alternativo para erro de perturbação \(\le 0{,}5^\circ\): \(K_p = 5{,}73\) N·m/rad.

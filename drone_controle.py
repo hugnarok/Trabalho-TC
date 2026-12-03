@@ -1,0 +1,515 @@
+"""
+Trabalho de Teoria de Controle - Tema 1: Modelagem e estabilizacao de um drone quadricoptero.
+
+Codigo unico de simulacao e verificacao dos itens do relatorio:
+    item 5          resposta da planta ao degrau de torque (malha aberta)
+    itens 6 e 7     controlador proporcional: equacao caracteristica e Routh-Hurwitz
+    item 9          influencia de K sobre polos, frequencia natural e amortecimento
+    item 10         limitacoes do controlador proporcional
+    item 11         LGR do controlador proporcional
+    itens 13 a 15  resposta ao degrau com controlador P
+    itens 17 e 18  controlador PD: sintonia por alocacao de polos
+    item 19         LGR do sistema compensado com PD
+    item 21         diagrama de Bode e margens do PD
+    itens 20 a 24  resposta, torque, perturbacao e limitacao do PD
+
+Uso:
+    python drone_controle.py          # roda todos os itens e gera as figuras em figs/
+    python drone_controle.py 17       # roda apenas o item indicado
+
+Requisitos: numpy e matplotlib.
+"""
+import os
+import sys
+
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# ----------------------------------------------------------------------------
+# Parametros do drone (enunciado do tema 1)
+# ----------------------------------------------------------------------------
+J = 0.025                      # kg.m^2, momento de inercia em torno do eixo de pitch
+MASSA = 1.5                    # kg
+G_ACC = 9.81                   # m/s^2
+L = 0.20                       # m, braco de alavanca longitudinal
+TAU_D = 0.05                   # N.m, torque de perturbacao (de t = 4 s a t = 10 s)
+TAU_MAX = L * MASSA * G_ACC    # N.m, limite de torque de controle (item 3)
+THETA_REF_DEG = 10.0
+THETA_REF = np.radians(THETA_REF_DEG)
+GANHO_PLANTA = 1.0 / J         # 40, de G(s) = 40/s^2
+
+FIG_DIR = "figs"
+
+
+def salva(fig, nome):
+    os.makedirs(FIG_DIR, exist_ok=True)
+    fig.savefig(os.path.join(FIG_DIR, nome), dpi=200)
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------------
+# Simulacao da malha: J*theta'' = tau_c + tau_d(t),  tau_c = Kp*(ref - theta) - Kd*theta'
+# (P: Kd = 0; PD: Kd > 0). Integracao por Runge-Kutta de 4a ordem.
+# ----------------------------------------------------------------------------
+def simula(Kp, Kd, t, perturbacao=False, ref=THETA_REF):
+    dt = t[1] - t[0]
+
+    def tau_pert(tt):
+        return TAU_D if (perturbacao and 4.0 <= tt <= 10.0) else 0.0
+
+    def deriv(tt, x):
+        tau_c = Kp * (ref - x[0]) - Kd * x[1]
+        return np.array([x[1], (tau_c + tau_pert(tt)) / J]), tau_c
+
+    x = np.zeros(2)
+    th = np.zeros_like(t)
+    tau = np.zeros_like(t)
+    for i in range(len(t)):
+        th[i] = x[0]
+        k1, tau[i] = deriv(t[i], x)
+        if i + 1 < len(t):
+            k2, _ = deriv(t[i] + dt / 2, x + dt / 2 * k1)
+            k3, _ = deriv(t[i] + dt / 2, x + dt / 2 * k2)
+            k4, _ = deriv(t[i] + dt, x + dt * k3)
+            x = x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
+    return np.degrees(th), tau
+
+
+def indicadores(th_deg, t, ref_deg=THETA_REF_DEG, janela=None):
+    """Mp (%), tr 10-90 % (s), ts 2 % (s, ou None se nao acomoda) e erro final (graus)."""
+    if janela is None:
+        janela = t[-1]
+    m = t <= janela
+    th, tt = th_deg[m], t[m]
+    Mp = (th.max() - ref_deg) / ref_deg * 100.0
+    i10 = np.argmax(th >= 0.1 * ref_deg)
+    i90 = np.argmax(th >= 0.9 * ref_deg)
+    tr = np.interp(0.9 * ref_deg, [th[i90 - 1], th[i90]], [tt[i90 - 1], tt[i90]]) \
+        - np.interp(0.1 * ref_deg, [th[i10 - 1], th[i10]], [tt[i10 - 1], tt[i10]])
+    fora = np.abs(th - ref_deg) > 0.02 * ref_deg
+    ts = None if fora[-1] else tt[np.where(fora)[0][-1]]
+    return Mp, tr, ts, abs(th[-1] - ref_deg)
+
+
+def margem_de_fase_pd(Kp, Kd):
+    """L(s) = 40(Kd s + Kp)/s^2. |L(jwc)| = 1  ->  wc^4 = 1600 (Kp^2 + Kd^2 wc^2)."""
+    a, b = 1600.0 * Kd**2, 1600.0 * Kp**2
+    wc = np.sqrt((a + np.sqrt(a**2 + 4.0 * b)) / 2.0)
+    mf = 180.0 + np.degrees(np.angle(40.0 * (Kd * 1j * wc + Kp) / (1j * wc) ** 2))
+    return wc, mf
+
+
+# ----------------------------------------------------------------------------
+# Item 5 - resposta da planta G(s)=40/s^2 ao degrau de torque (malha aberta)
+# ----------------------------------------------------------------------------
+def item5():
+    print("== Item 5: planta em malha aberta, degrau de torque 0,05 N.m ==")
+    t = np.linspace(0, 2, 500)
+    tau0 = TAU_D
+    theta = 0.5 * GANHO_PLANTA * tau0 * t**2          # rad
+    omega = GANHO_PLANTA * tau0 * t                    # rad/s
+    for tt in (1, 2):
+        th = 0.5 * GANHO_PLANTA * tau0 * tt**2
+        print("  theta(%d s) = %.3f rad = %.1f graus" % (tt, th, np.degrees(th)))
+
+    fig, ax = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+    ax[0].plot(t, np.degrees(theta), lw=2)
+    ax[0].set_ylabel(r"$\theta$ (graus)")
+    ax[0].set_title(r"Resposta da planta $G(s)=40/s^2$ a um degrau de torque de 0,05 N$\cdot$m")
+    ax[0].grid(True)
+    ax[1].plot(t, np.degrees(omega), lw=2, color="tab:orange")
+    ax[1].set_ylabel(r"$\omega = d\theta/dt$ (graus/s)")
+    ax[1].set_xlabel("t (s)")
+    ax[1].grid(True)
+    plt.tight_layout()
+    salva(fig, "fig_item5_degrau.png")
+
+
+# ----------------------------------------------------------------------------
+# Itens 6 e 7 - controlador P: equacao caracteristica e Routh-Hurwitz
+# ----------------------------------------------------------------------------
+def item7():
+    print("== Itens 6 e 7: s^2 + 40K = 0 e criterio de Routh-Hurwitz ==")
+    print("  coeficientes: 1 (s^2), 0 (s), 40K (termo independente)")
+    print("  estabilidade assintotica exige todos positivos: 0 > 0 nunca se cumpre -> faixa de K vazia")
+    Ks = [-0.5, 0.0, 0.5]
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    ax.axvline(0, color="k", lw=1)
+    ax.axhline(0, color="k", lw=1)
+    ax.axvspan(0, 6, color="tab:red", alpha=0.06)
+    ax.axvspan(-6, 0, color="tab:green", alpha=0.06)
+    cores = ["tab:red", "tab:green", "tab:blue"]
+    for K, cor in zip(Ks, cores):
+        raizes = np.roots([1.0, 0.0, 40.0 * K])
+        print("  K = %5.2f -> polos %s" % (K, np.round(raizes, 3)))
+        for r in raizes:
+            ax.plot(r.real, r.imag, "x", ms=10, mew=2.5, color=cor)
+        ax.plot([], [], "x", color=cor, mew=2.5, label="K = %g" % K)
+    ax.set_xlim(-6, 6)
+    ax.set_ylim(-7, 7)
+    ax.set_xlabel(r"$\mathrm{Re}(s)$")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$")
+    ax.set_title(r"Polos de malha fechada de $s^2+40K=0$")
+    ax.text(-5.8, 6.2, "semiplano esquerdo\n(estável)", fontsize=8, va="top")
+    ax.text(0.2, 6.2, "semiplano direito\n(instável)", fontsize=8, va="top")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="lower right", fontsize=9)
+    plt.tight_layout()
+    salva(fig, "fig_item7_polos.png")
+
+
+# ----------------------------------------------------------------------------
+# Item 9 - influencia de K sobre polos, omega_n, zeta e periodo
+# ----------------------------------------------------------------------------
+def item9():
+    print("== Item 9: frequencia natural e amortecimento com K ==")
+    Ks = [0.1, 0.4, 1.0]
+    print("  %5s %12s %10s %12s" % ("K", "wn (rad/s)", "zeta", "periodo (s)"))
+    for K in Ks:
+        wn = np.sqrt(40.0 * K)
+        zeta = 0.0                       # coeficiente de s e nulo
+        print("  %5.2f %12.3f %10.3f %12.3f" % (K, wn, zeta, 2 * np.pi / wn))
+
+    Kc = np.linspace(0.0, 1.0, 200)
+    wn_c = np.sqrt(40.0 * Kc)
+    fig, ax = plt.subplots(figsize=(6.5, 5))
+    ax.axvspan(-1, 0, color="tab:green", alpha=0.06)
+    ax.axvspan(0, 1, color="tab:red", alpha=0.06)
+    ax.axhline(0, color="k", lw=1)
+    ax.axvline(0, color="k", lw=1)
+    ax.plot(np.zeros_like(wn_c), wn_c, color="tab:gray", lw=1.5, label=r"$K\in[0;1]$")
+    ax.plot(np.zeros_like(wn_c), -wn_c, color="tab:gray", lw=1.5)
+    for K, cor in zip(Ks, ["tab:blue", "tab:orange", "tab:purple"]):
+        wn = np.sqrt(40.0 * K)
+        ax.plot([0, 0], [wn, -wn], "x", ms=10, mew=2.5, color=cor, label="K = %g" % K)
+        ax.annotate("K=%g\n$\\omega_n$=%.2f" % (K, wn), xy=(0, wn), xytext=(0.12, wn + 0.4),
+                    fontsize=8, color=cor)
+    ax.set_xlim(-1, 1)
+    ax.set_ylim(-8, 8)
+    ax.set_xlabel(r"$\mathrm{Re}(s)$")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$  (rad/s)")
+    ax.set_title(r"Polos de malha fechada com $K$ crescente ($\zeta=0$)")
+    ax.text(-0.95, -7.6, "estável", fontsize=8, va="bottom", color="tab:green")
+    ax.text(0.05, -7.6, "instável", fontsize=8, va="bottom", color="tab:red")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="lower right", fontsize=9)
+    plt.tight_layout()
+    salva(fig, "fig_item9_polos.png")
+
+
+# ----------------------------------------------------------------------------
+# Item 10 - limitacoes do proporcional: erro com perturbacao e saturacao
+# ----------------------------------------------------------------------------
+def item10():
+    print("== Item 10: limitacoes do controlador P ==")
+    for K in [0.1, 0.4, 1.0, 5.73]:
+        e = TAU_D / K
+        print("  K = %4.2f -> erro com perturbacao = %.4f rad = %.2f graus" % (K, e, np.degrees(e)))
+    K_min = TAU_D / np.radians(0.5)
+    K_max = TAU_MAX / THETA_REF
+    print("  ganho minimo para erro <= 0,5 graus: K >= %.2f" % K_min)
+    print("  ganho maximo sem saturar o torque (10 graus): K <= %.2f" % K_max)
+    print("  faixa com erro e saturacao atendidos: %.2f <= K <= %.2f" % (K_min, K_max))
+
+
+# ----------------------------------------------------------------------------
+# Item 11 - LGR do controlador proporcional
+# ----------------------------------------------------------------------------
+def item11():
+    print("== Item 11: LGR de 1 + K*40/s^2 = 0 ==")
+    residuo = 0.0
+    for K in np.linspace(0.0, 1.6, 400)[1:]:          # K = 0 leva ao polo na origem
+        for s in np.roots([1.0, 0.0, 40.0 * K]):
+            residuo = max(residuo, abs(1.0 + K * GANHO_PLANTA / s**2))
+    print("  maior residuo |1 + K G(s)| sobre o LGR: %.2e" % residuo)
+    print("  polos de malha aberta: s = 0 (duplo); ramos: 2; assintotas: +-90 graus; centroide: 0")
+
+    # regiao desejada (item 15): sigma <= -2 e zeta >= 0,591
+    ln_mp = np.log(0.10)
+    zeta_min = -ln_mp / np.sqrt(np.pi**2 + ln_mp**2)
+    beta = np.arccos(zeta_min)
+    print("  regiao desejada: sigma <= -2 e zeta >= %.4f (setor de %.2f graus)" %
+          (zeta_min, np.degrees(beta)))
+
+    fig, ax = plt.subplots(figsize=(7.2, 5.2))
+    ax.axhline(0, color="k", lw=1)
+    ax.axvline(0, color="k", lw=1)
+    ax.axvspan(-7, 0, color="tab:green", alpha=0.05)
+    ax.axvspan(0, 2, color="tab:red", alpha=0.07)
+    xr = np.linspace(-7, -2, 100)
+    ax.fill_between(xr, -np.abs(xr) * np.tan(beta), np.abs(xr) * np.tan(beta),
+                    color="tab:green", alpha=0.3, label=r"região desejada")
+    w_max = np.sqrt(40.0 * 1.6)
+    ax.plot(np.zeros(400), np.linspace(-w_max, w_max, 400), color="tab:gray", lw=2,
+            label="LGR (ramos sobre o eixo imaginário)")
+    ax.plot([0], [0], "x", ms=14, mew=3, color="black", label="polo de malha aberta (s=0, duplo)")
+    for K, cor in zip([0.1, 0.4, 1.0], ["tab:blue", "tab:orange", "tab:purple"]):
+        w = np.sqrt(40.0 * K)
+        ax.plot([0, 0], [w, -w], "o", ms=7, color=cor, label="K = %g" % K)
+    ax.set_xlim(-7, 2)
+    ax.set_ylim(-8, 8)
+    ax.set_xlabel(r"$\mathrm{Re}(s)$ = $\sigma$ (s$^{-1}$)")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$ (rad/s)")
+    ax.set_title(r"LGR de $1+K\,\dfrac{40}{s^2}=0$")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="lower left", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item11_lgr.png")
+
+
+# ----------------------------------------------------------------------------
+# Itens 13 a 15 - resposta ao degrau de 10 graus com controlador P
+# ----------------------------------------------------------------------------
+def item13():
+    print("== Itens 13 a 15: degrau de 10 graus com controlador P (sem perturbacao) ==")
+    t = np.linspace(0.0, 5.0, 5001)
+    Ks = [0.1, 0.4, 1.0]
+    resultados = {}
+    print("  %5s %9s %8s %8s %9s %12s" % ("K", "wn(rad/s)", "T (s)", "tr (s)", "Mp (%)", "ts"))
+    for K in Ks:
+        th, _ = simula(K, 0.0, t)
+        wn = np.sqrt(40.0 * K)
+        Mp, tr, ts, _ = indicadores(th, t)
+        ts_txt = "inexistente" if ts is None else "%.2f s" % ts
+        print("  %5.1f %9.3f %8.3f %8.3f %9.1f  %s" % (K, wn, 2 * np.pi / wn, tr, Mp, ts_txt))
+        resultados[K] = th
+
+    fig, ax = plt.subplots(figsize=(7.4, 4.4))
+    ax.axhline(THETA_REF_DEG, color="k", ls="--", lw=1.2, label=r"referência $\theta_{ref}=10^\circ$")
+    ax.axhspan(0.98 * THETA_REF_DEG, 1.02 * THETA_REF_DEG, color="tab:green", alpha=0.2,
+               label=r"faixa de acomodação ($\pm2\%$)")
+    ax.axhline(1.1 * THETA_REF_DEG, color="tab:red", ls=":", lw=1.2,
+               label=r"limite de sobressinal ($11^\circ$)")
+    for K, cor in zip(Ks, ["tab:blue", "tab:green", "tab:red"]):
+        ax.plot(t, resultados[K], color=cor, lw=2,
+                label=r"$K=%g$ ($\omega_n=%.2f$ rad/s)" % (K, np.sqrt(40.0 * K)))
+    ax.set_xlim(0, 5)
+    ax.set_ylim(-1, 30)
+    ax.set_xlabel("t (s)")
+    ax.set_ylabel(r"$\theta$ (graus)")
+    ax.set_title(r"Resposta ao degrau de $10^\circ$ com controlador P (sem perturbação)")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper right", fontsize=7.5, ncol=2)
+    plt.tight_layout()
+    salva(fig, "fig_item13_resposta.png")
+
+
+# ----------------------------------------------------------------------------
+# Itens 17 e 18 - controlador PD: sintonia por alocacao de polos
+# ----------------------------------------------------------------------------
+def item17():
+    print("== Itens 17 e 18: PD, sintonia com zeta = 0,7 ==")
+    zeta = 0.7
+    t = np.linspace(0.0, 6.0, 12001)
+    print("  %6s %8s %8s %8s %8s %8s %10s %9s" %
+          ("wn", "Kp", "Kd", "tr(s)", "ts(s)", "Mp(%)", "|tau|max", "MF(gr)"))
+    for wn in [3.5, 5.0, 8.0]:
+        Kp = wn**2 / 40.0
+        Kd = 2.0 * zeta * wn / 40.0
+        th, tau = simula(Kp, Kd, t)
+        Mp, tr, ts, _ = indicadores(th, t, janela=4.0)
+        _, mf = margem_de_fase_pd(Kp, Kd)
+        print("  %6.1f %8.4f %8.4f %8.3f %8.3f %8.2f %10.4f %9.1f" %
+              (wn, Kp, Kd, tr, ts if ts else float("nan"), Mp, np.max(np.abs(tau)), mf))
+    wn = 5.0
+    Kp, Kd = wn**2 / 40.0, 2.0 * zeta * wn / 40.0
+    print("  adotado: Kp = %.4f N.m/rad, Kd = %.4f N.m.s/rad" % (Kp, Kd))
+    print("  polos de malha fechada:", np.round(np.roots([1.0, 40 * Kd, 40 * Kp]), 3))
+    print("  zero se a derivada atuasse no erro: s = %.3f" % (-Kp / Kd))
+    # comparacao: derivada sobre o erro (zero em -Kp/Kd) -> sobressinal acima de 10 %
+    th, _ = simula(Kp, Kd, t)
+    th_erro = th + (Kd / Kp) * np.gradient(th, t[1] - t[0])
+    Mp_e, _, _, _ = indicadores(th_erro, t, janela=4.0)
+    print("  derivada sobre o erro (mesmos ganhos): Mp = %.2f %%" % Mp_e)
+
+
+# ----------------------------------------------------------------------------
+# Item 19 - LGR do sistema compensado com PD
+# ----------------------------------------------------------------------------
+def item19():
+    print("== Item 19: LGR do sistema compensado com PD ==")
+    Kp, Kd = 0.625, 0.175
+    z = Kp / Kd
+    k_proj = 40.0 * Kd
+    s_enc = -2.0 * z
+    print("  z = Kp/Kd = %.4f; ponto de encontro s = %.4f (Kd = %.4f)" % (z, s_enc, 4 * z / 40))
+    polos = np.roots([1.0, k_proj, k_proj * z])
+    print("  projeto k = %.2f: polos %s; wn = %.3f; zeta = %.3f" %
+          (k_proj, np.round(polos, 3), np.sqrt(k_proj * z), k_proj / (2 * np.sqrt(k_proj * z))))
+    zeta_min = 0.5912
+    k_faixa = max(4.0 * z * zeta_min**2, 4.0)
+    print("  faixa de k na regiao desejada: %.3f <= k <= %.3f" % (k_faixa, 4 * z))
+
+    fig, ax = plt.subplots(figsize=(7.4, 5.0))
+    ax.axhline(0, color="k", lw=1)
+    ax.axvline(0, color="k", lw=1)
+    ax.axvspan(-10, 0, color="tab:green", alpha=0.04)
+    ax.axvspan(0, 1.5, color="tab:red", alpha=0.07)
+    beta = np.arccos(zeta_min)
+    xr = np.linspace(-10, -2, 100)
+    ax.fill_between(xr, -np.abs(xr) * np.tan(beta), np.abs(xr) * np.tan(beta),
+                    color="tab:green", alpha=0.25, label="região desejada")
+    kc = np.linspace(0.0, 4 * z, 400)
+    re = -kc / 2.0
+    im = np.sqrt(np.maximum(4.0 * kc * z - kc**2, 0.0)) / 2.0
+    ax.plot(re, im, color="tab:blue", lw=2, label="LGR do PD")
+    ax.plot(re, -im, color="tab:blue", lw=2)
+    kr = np.linspace(4 * z, 400.0, 2000)
+    disc = np.sqrt(kr**2 - 4.0 * kr * z)
+    ax.plot((-kr + disc) / 2.0, np.zeros_like(kr), color="tab:blue", lw=2)
+    ax.plot((-kr - disc) / 2.0, np.zeros_like(kr), color="tab:blue", lw=2)
+    ax.plot([0], [0], "x", ms=13, mew=3, color="black", label="polo duplo de MA (s=0)")
+    ax.plot([-z], [0], "o", ms=9, mfc="white", mew=2, color="black", label="zero de MA (s=-Kp/Kd)")
+    ax.plot([s_enc], [0], "s", ms=7, color="tab:gray", label="encontro dos ramos (s=-2z)")
+    ax.plot(polos.real, polos.imag, "D", ms=9, color="tab:red",
+            label="projeto (Kp=0,625; Kd=0,175)")
+    ax.set_xlim(-10, 1.5)
+    ax.set_ylim(-6, 6)
+    ax.set_aspect("equal")
+    ax.set_xlabel(r"$\mathrm{Re}(s)$ = $\sigma$ (s$^{-1}$)")
+    ax.set_ylabel(r"$\mathrm{Im}(s)$ (rad/s)")
+    ax.set_title(r"LGR do sistema compensado: $1+40K_d\,(s+z)/s^2=0$, $z=K_p/K_d$")
+    ax.grid(True, alpha=0.4)
+    ax.legend(loc="upper left", fontsize=7.5)
+    plt.tight_layout()
+    salva(fig, "fig_item19_lgr_pd.png")
+
+
+# ----------------------------------------------------------------------------
+# Item 21 - diagrama de Bode e margens do PD
+# ----------------------------------------------------------------------------
+def item21():
+    print("== Item 21: Bode da malha compensada com PD ==")
+    Kp, Kd = 0.625, 0.175
+    w = np.logspace(-2, 3, 20000)
+    s = 1j * w
+    Lw = 40.0 * (Kd * s + Kp) / s**2
+    mag_db = 20.0 * np.log10(np.abs(Lw))
+    fase_deg = np.degrees(np.unwrap(np.angle(Lw)))
+    wc, mf = margem_de_fase_pd(Kp, Kd)
+    cruza = np.where(np.diff(np.sign(fase_deg + 180.0)))[0]
+    print("  fase de L: de %.2f a %.2f graus; cruzamentos de -180 graus: %d" %
+          (fase_deg.min(), fase_deg.max(), len(cruza)))
+    print("  margem de ganho: %s" % ("infinita (nao definida)" if len(cruza) == 0 else "definida"))
+    print("  wc = %.4f rad/s; margem de fase = %.2f graus (requisito >= 45)" % (wc, mf))
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 6.6), sharex=True)
+    ax1.semilogx(w, mag_db, color="tab:blue", lw=2)
+    ax1.axhline(0, color="k", lw=1)
+    ax1.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax1.plot([wc], [0], "o", color="tab:red", ms=7)
+    ax1.annotate(r"$\omega_c=%.2f$ rad/s" % wc, xy=(wc, 0), xytext=(wc * 1.5, 25),
+                 arrowprops=dict(arrowstyle="->", color="tab:gray"), fontsize=9)
+    ax1.set_ylabel(r"$|L(j\omega)|$ (dB)")
+    ax1.set_title(r"Diagrama de Bode de $L(s)=40\,(K_d s+K_p)/s^2$ com PD")
+    ax1.grid(True, which="both", alpha=0.4)
+    ax2.semilogx(w, fase_deg, color="tab:orange", lw=2)
+    ax2.axhline(-180, color="k", lw=1, label=r"$-180^\circ$")
+    ax2.axhline(-135, color="tab:green", ls=":", lw=1.5, label=r"$-135^\circ$ (MF = 45°)")
+    ax2.axvline(wc, color="tab:gray", ls="--", lw=1)
+    ax2.plot([wc], [-180 + mf], "o", color="tab:red", ms=7)
+    ax2.annotate("MF = %.1f°" % mf, xy=(wc, -180 + mf), xytext=(wc * 1.6, -180 + mf - 40),
+                 arrowprops=dict(arrowstyle="<->", color="tab:red"), fontsize=9, color="tab:red")
+    ax2.set_xlabel(r"$\omega$ (rad/s)")
+    ax2.set_ylabel("fase (graus)")
+    ax2.set_ylim(-200, 0)
+    ax2.grid(True, which="both", alpha=0.4)
+    ax2.legend(loc="lower right", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item21_bode.png")
+
+
+# ----------------------------------------------------------------------------
+# Itens 20, 22, 23 e 24 - PD: degrau, torque, perturbacao e limitacao
+# ----------------------------------------------------------------------------
+def item20_24():
+    print("== Itens 20, 22, 23 e 24: PD (Kp = 0,625; Kd = 0,175) ==")
+    Kp, Kd = 0.625, 0.175
+    t = np.linspace(0.0, 14.0, 14001)
+
+    # Item 20
+    th_step, tau_step = simula(Kp, Kd, t)
+    Mp, tr, ts, ess = indicadores(th_step, t, janela=4.0)
+    print("  item 20: Mp = %.2f %%, tr = %.3f s, ts = %.3f s, erro = %.4f graus" % (Mp, tr, ts, ess))
+
+    # Item 22
+    tau_pico = np.max(np.abs(tau_step))
+    f_base = MASSA * G_ACC / 4.0
+    print("  item 22: tau inicial = %.4f N.m (limite %.3f N.m)" % (tau_pico, TAU_MAX))
+    print("           empuxo por motor: %.3f +/- %.3f N -> [%.3f; %.3f] N (faixa 0 a 8 N)" %
+          (f_base, tau_pico / (4 * L), f_base - tau_pico / (4 * L), f_base + tau_pico / (4 * L)))
+
+    # Item 23
+    th_d, tau_d_resp = simula(Kp, Kd, t, perturbacao=True)
+    erro_pert = TAU_D / Kp
+    print("  item 23: erro de regime = tau_d/Kp = %.4f rad = %.2f graus" % (erro_pert, np.degrees(erro_pert)))
+    print("           angulo em regime = %.2f graus; pico = %.2f graus" %
+          (THETA_REF_DEG + np.degrees(erro_pert), th_d.max()))
+    print("           torque em regime com perturbacao = %.4f N.m (= -tau_d)" %
+          tau_d_resp[(t > 9.5) & (t <= 10.0)][-1])
+
+    # Item 24
+    Kp_min = TAU_D / np.radians(0.5)
+    wn_alt = np.sqrt(40.0 * Kp_min)
+    Kd_alt = 2 * 0.7 * wn_alt / 40.0
+    th_alt, tau_alt = simula(Kp_min, Kd_alt, t, perturbacao=True)
+    erro_alt = abs(th_alt[(t > 9.9) & (t <= 10.0)][-1] - THETA_REF_DEG)
+    print("  item 24: Kp minimo para erro <= 0,5 graus = %.2f N.m/rad" % Kp_min)
+    print("           com Kp = %.2f: wn = %.2f rad/s, Kd = %.3f, torque inicial = %.3f N.m" %
+          (Kp_min, wn_alt, Kd_alt, Kp_min * THETA_REF))
+    print("           erro na simulacao com perturbacao = %.3f graus" % erro_alt)
+
+    # Figura de tres paineis
+    fig, ax = plt.subplots(3, 1, figsize=(7.2, 8.4))
+    ax[0].plot(t, th_step, color="tab:blue", lw=2, label="PD, degrau de 10°")
+    ax[0].axhline(THETA_REF_DEG, color="k", ls="--", lw=1, label="referência")
+    ax[0].axhspan(9.8, 10.2, color="tab:green", alpha=0.2, label="±2%")
+    ax[0].set_xlim(0, 4)
+    ax[0].set_ylabel(r"$\theta$ (graus)")
+    ax[0].set_title("(a) Resposta ao degrau (item 20)")
+    ax[0].grid(True, alpha=0.4)
+    ax[0].legend(loc="lower right", fontsize=8)
+    ax[1].plot(t, tau_step, color="tab:orange", lw=2)
+    ax[1].axhline(TAU_MAX, color="tab:red", ls=":", lw=1.2, label="limite do item 3")
+    ax[1].set_xlim(0, 4)
+    ax[1].set_ylabel(r"$\tau_c$ (N$\cdot$m)")
+    ax[1].set_title("(b) Torque de controle (item 22)")
+    ax[1].grid(True, alpha=0.4)
+    ax[1].legend(loc="upper right", fontsize=8)
+    ax[2].plot(t, th_d, color="tab:blue", lw=2, label=r"PD, $K_p=0{,}625$")
+    ax[2].plot(t, th_alt, color="tab:green", lw=1.5, ls="--",
+               label=r"PD alternativo, $K_p=%.2f$" % Kp_min)
+    ax[2].axhline(THETA_REF_DEG, color="k", ls="--", lw=1)
+    ax[2].axvspan(4, 10, color="tab:red", alpha=0.07, label="perturbação 0,05 N·m")
+    ax[2].set_xlabel("t (s)")
+    ax[2].set_ylabel(r"$\theta$ (graus)")
+    ax[2].set_title("(c) Rejeição da perturbação (itens 23 e 24)")
+    ax[2].grid(True, alpha=0.4)
+    ax[2].legend(loc="upper right", fontsize=8)
+    plt.tight_layout()
+    salva(fig, "fig_item20_24_pd.png")
+
+
+# ----------------------------------------------------------------------------
+# Execucao
+# ----------------------------------------------------------------------------
+ITENS = {
+    "5": item5,
+    "7": item7,
+    "9": item9,
+    "10": item10,
+    "11": item11,
+    "13": item13,
+    "17": item17,
+    "19": item19,
+    "20": item20_24,
+    "21": item21,
+}
+
+if __name__ == "__main__":
+    escolhidos = sys.argv[1:] or list(ITENS)
+    for chave in escolhidos:
+        ITENS[chave]()
+        print()
